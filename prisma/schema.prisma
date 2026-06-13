@@ -34,6 +34,7 @@ enum QuizType {
   RANDOM // random questions within the rating band
   HARD // challenging — difficulty above the user's rating
   NORMAL // balanced, difficulty around the user's rating
+  PRACTICE // self-paced, instant-feedback; feeds the knowledge graph but not rating
 }
 
 enum QuizStatus {
@@ -84,6 +85,7 @@ model User {
   status       UserStatus @default(PROVISIONAL)
   quizCount    Int        @default(0) // completed quizzes
   introDone    Boolean    @default(false)
+  isAdmin      Boolean    @default(false) // gates access to the /admin control plane
   createdAt    DateTime   @default(now())
   updatedAt    DateTime   @updatedAt
 

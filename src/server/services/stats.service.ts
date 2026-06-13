@@ -299,7 +299,9 @@ export async function getLearnerAnalytics(userId: string) {
       },
     }),
     prisma.quiz.findMany({
-      where: { userId, status: "COMPLETED" },
+      // Practice sessions feed accuracy/topic stats but never move rating, so
+      // they're excluded from the rating-vs-accuracy trend.
+      where: { userId, status: "COMPLETED", type: { not: "PRACTICE" } },
       orderBy: { completedAt: "asc" },
       select: { id: true, ratingAfter: true, type: true, completedAt: true },
     }),

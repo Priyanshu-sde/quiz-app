@@ -9,6 +9,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   const session = await auth();
   if (!session?.user) redirect("/login");
   const username = (session.user as { userId?: string }).userId ?? session.user.name;
+  const isAdmin = Boolean((session.user as { isAdmin?: boolean }).isAdmin);
 
   return (
     <div className="relative min-h-screen">
@@ -37,11 +38,13 @@ export default async function AppLayout({ children }: { children: React.ReactNod
                   <BarChart3 className="size-4" /> Analytics
                 </Link>
               </Button>
-              <Button asChild variant="ghost" size="sm">
-                <Link href="/admin">
-                  <Shield className="size-4" /> Admin
-                </Link>
-              </Button>
+              {isAdmin && (
+                <Button asChild variant="ghost" size="sm">
+                  <Link href="/admin">
+                    <Shield className="size-4" /> Admin
+                  </Link>
+                </Button>
+              )}
             </nav>
           </div>
           <div className="flex items-center gap-3">

@@ -30,7 +30,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         const ok = await bcrypt.compare(password, user.passwordHash);
         if (!ok) return null;
 
-        return { id: user.id, name: user.name, userId: user.userId };
+        return { id: user.id, name: user.name, userId: user.userId, isAdmin: user.isAdmin };
       },
     }),
   ],
@@ -39,6 +39,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       if (user) {
         token.uid = (user as { id: string }).id;
         token.username = (user as { userId?: string }).userId;
+        token.isAdmin = (user as { isAdmin?: boolean }).isAdmin ?? false;
       }
       return token;
     },
@@ -46,6 +47,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       if (token.uid) {
         (session.user as { id?: string }).id = token.uid as string;
         (session.user as { userId?: string }).userId = token.username as string;
+        (session.user as { isAdmin?: boolean }).isAdmin = Boolean(token.isAdmin);
       }
       return session;
     },

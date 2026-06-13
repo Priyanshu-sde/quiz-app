@@ -1,8 +1,10 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { auth } from "@/lib/auth";
 import { getDashboard } from "@/server/services/stats.service";
 import { RatingRing } from "@/components/rating-ring";
 import { StartQuiz } from "@/components/start-quiz";
+import { Button } from "@/components/ui/button";
 import { RatingLineChart, SubjectBarChart } from "@/components/charts/charts";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +16,7 @@ import {
   CheckCircle2,
   Flame,
   Gauge,
+  GraduationCap,
   Snowflake,
   Sparkles,
   Target,
@@ -101,7 +104,14 @@ export default async function DashboardPage() {
                 Keep climbing — each quiz adapts to your weak topics.
               </p>
             </div>
-            <StartQuiz kind="adaptive" />
+            <div className="flex items-center gap-3">
+              <Button size="lg" variant="outline" asChild>
+                <Link href="/practice">
+                  <GraduationCap className="size-4" /> Practice
+                </Link>
+              </Button>
+              <StartQuiz kind="adaptive" />
+            </div>
           </div>
           <div className="grid gap-4 sm:grid-cols-3">
             <Stat label="Accuracy" value={`${d.accuracy}%`} sub={`${d.totalSolved}/${d.totalAttempts} correct`} />
@@ -160,6 +170,7 @@ export default async function DashboardPage() {
               <p className="text-sm text-muted-foreground">No quizzes yet.</p>
             )}
             {d.recentQuizzes.map((q) => {
+              const isPractice = q.type === "PRACTICE";
               const delta = (q.ratingAfter ?? 0) - (q.ratingBefore ?? 0);
               const up = delta >= 0;
               return (
@@ -173,16 +184,20 @@ export default async function DashboardPage() {
                       {q.questions} Q
                     </span>
                   </div>
-                  <span
-                    className={cn(
-                      "flex items-center gap-1 font-mono text-sm font-medium",
-                      up ? "text-success" : "text-destructive",
-                    )}
-                  >
-                    {up ? <ArrowUpRight className="size-3" /> : <ArrowDownRight className="size-3" />}
-                    {up ? "+" : ""}
-                    {delta}
-                  </span>
+                  {isPractice ? (
+                    <span className="font-mono text-sm text-muted-foreground">practice</span>
+                  ) : (
+                    <span
+                      className={cn(
+                        "flex items-center gap-1 font-mono text-sm font-medium",
+                        up ? "text-success" : "text-destructive",
+                      )}
+                    >
+                      {up ? <ArrowUpRight className="size-3" /> : <ArrowDownRight className="size-3" />}
+                      {up ? "+" : ""}
+                      {delta}
+                    </span>
+                  )}
                 </div>
               );
             })}

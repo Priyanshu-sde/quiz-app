@@ -1,7 +1,7 @@
 import { notFound, redirect } from "next/navigation";
 import { auth } from "@/lib/auth";
-import { getPlayableQuiz } from "@/server/services/quiz.service";
-import { QuizRunner, type RunnerQuestion } from "@/components/quiz-runner";
+import { getPlayableQuiz, getQuizResult } from "@/server/services/quiz.service";
+import { QuizRunner, QuizResults, type RunnerQuestion } from "@/components/quiz-runner";
 
 export default async function QuizPage({
   params,
@@ -15,7 +15,16 @@ export default async function QuizPage({
 
   const quiz = await getPlayableQuiz(id, userId);
   if (!quiz) notFound();
-  if (quiz.status === "COMPLETED") redirect("/dashboard");
+
+  // A completed quiz shows its results recap. This also handles the automatic
+  // route refresh Next.js triggers after the submit Server Action: the page
+  // re-runs, finds the quiz COMPLETED, and renders results instead of bouncing
+  // to the dashboard.
+  if (quiz.status === "COMPLETED") {
+    const result = await getQuizResult(id, userId);
+    if (!result) redirect("/dashboard");
+    return <QuizResults result={result} />;
+  }
 
   const questions: RunnerQuestion[] = quiz.questions.map((qq) => ({
     id: qq.question.id,

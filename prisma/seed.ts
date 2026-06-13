@@ -248,6 +248,20 @@ async function main() {
     },
   });
 
+  // Demo admin *app* user — login (userId/password) is gated to the User table,
+  // so this is the account that can actually reach the /admin control plane.
+  await prisma.user.upsert({
+    where: { userId: "admin" },
+    update: { isAdmin: true },
+    create: {
+      userId: "admin",
+      name: "Platform Admin",
+      passwordHash: adminPass,
+      isAdmin: true,
+      introDone: true,
+    },
+  });
+
   // Subjects + topics
   const subjectIds = new Map<string, string>();
   for (const name of SUBJECTS) {
@@ -316,7 +330,7 @@ async function main() {
   }
 
   console.log(
-    `✅ Seeded ${SUBJECTS.length} subjects, demo questions, admin (admin@ascent.dev / admin1234).`,
+    `✅ Seeded ${SUBJECTS.length} subjects, demo questions, admin app-login (userId: admin / admin1234).`,
   );
 }
 

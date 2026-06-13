@@ -96,7 +96,7 @@ export function QuizRunner({
     });
   }
 
-  if (result) return <Results result={result} />;
+  if (result) return <QuizResults result={result} />;
 
   return (
     <div className="mx-auto max-w-2xl space-y-5">
@@ -172,7 +172,7 @@ export function QuizRunner({
   );
 }
 
-function Results({ result }: { result: QuizResult }) {
+export function QuizResults({ result }: { result: QuizResult }) {
   const up = result.delta >= 0;
   const map = useMemo(
     () => new Map(result.breakdown.map((b) => [b.questionId, b])),

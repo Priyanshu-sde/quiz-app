@@ -1,6 +1,5 @@
 import Link from "next/link";
-import { redirect } from "next/navigation";
-import { auth } from "@/lib/auth";
+import { requireAdmin } from "@/lib/admin";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { BookOpen, FileQuestion, LayoutDashboard, ListTree, Shield } from "lucide-react";
@@ -13,8 +12,8 @@ const NAV = [
 ];
 
 export default async function AdminLayout({ children }: { children: React.ReactNode }) {
-  const session = await auth();
-  if (!session?.user) redirect("/login");
+  // Authority for the whole /admin subtree: non-admins are redirected out.
+  await requireAdmin();
 
   return (
     <div className="relative min-h-screen">

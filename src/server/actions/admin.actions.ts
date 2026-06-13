@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { requireAdmin } from "@/lib/admin";
 import { createSubject } from "@/server/services/subject.service";
 import { audit } from "@/server/services/audit.service";
 import {
@@ -20,9 +21,11 @@ import {
   enqueueTopicReorg,
 } from "@/workers/queues";
 
-// NOTE: in production gate these behind an authenticated admin session.
+// Every action below mutates the control plane — each guards with requireAdmin()
+// so the backend enforces admin access independently of any UI gating.
 
 export async function createSubjectAction(_prev: unknown, formData: FormData) {
+  await requireAdmin();
   const name = String(formData.get("name") ?? "").trim();
   const description = String(formData.get("description") ?? "").trim() || undefined;
   if (name.length < 2) return { error: "Subject name too short" };
@@ -36,6 +39,7 @@ export async function createSubjectAction(_prev: unknown, formData: FormData) {
 }
 
 export async function generateTopicsAction(subjectId: string) {
+  await requireAdmin();
   const job = await prisma.topicGenerationJob.create({
     data: { subjectId, status: "QUEUED" },
   });
@@ -69,6 +73,7 @@ export async function generateQuestionsAction(input: {
   minDifficulty?: number;
   maxDifficulty?: number;
 }) {
+  await requireAdmin();
   const { mode, subjectId, requested, minDifficulty, maxDifficulty } = genSchema.parse(input);
   const job = await prisma.questionGenerationJob.create({
     data: {
@@ -100,6 +105,7 @@ const regradeSchema = z.object({
  * a subject or the whole bank. Runs in the background (one AI call per question).
  */
 export async function regradeQuestionsAction(input: { subjectId?: string | null }) {
+  await requireAdmin();
   const { subjectId } = regradeSchema.parse(input);
   const job = await prisma.questionRegradeJob.create({
     data: { subjectId: subjectId || null, status: "QUEUED" },
@@ -132,6 +138,7 @@ export async function approveAllAction(input: {
   minD?: number;
   maxD?: number;
 }) {
+  await requireAdmin();
   const f = approveAllSchema.parse(input);
   const where: Prisma.QuestionWhereInput = { status: "PENDING" };
   if (f.subjectId) where.subjectId = f.subjectId;
@@ -154,6 +161,7 @@ export async function reviewQuestionAction(
   questionId: string,
   decision: "APPROVED" | "REJECTED",
 ) {
+  await requireAdmin();
   await prisma.question.update({
     where: { id: questionId },
     data: { status: decision },
@@ -182,6 +190,7 @@ const scanSchema = z.object({
 });
 
 export async function scanTopicsAction(input: { scope: "GLOBAL" | "SUBJECT"; subjectId?: string | null }) {
+  await requireAdmin();
   const { scope, subjectId } = scanSchema.parse(input);
   const job = await prisma.topicReorgJob.create({
     data: { scope, subjectId: scope === "SUBJECT" ? subjectId : null, status: "QUEUED" },
@@ -198,6 +207,7 @@ export async function scanTopicsAction(input: { scope: "GLOBAL" | "SUBJECT"; sub
 }
 
 export async function applyReorgProposalAction(proposalId: string) {
+  await requireAdmin();
   try {
     await applyProposal(proposalId);
   } catch (e) {
@@ -208,6 +218,7 @@ export async function applyReorgProposalAction(proposalId: string) {
 }
 
 export async function rejectReorgProposalAction(proposalId: string) {
+  await requireAdmin();
   await prisma.topicReorgProposal.update({
     where: { id: proposalId },
     data: { status: "REJECTED" },
@@ -217,6 +228,7 @@ export async function rejectReorgProposalAction(proposalId: string) {
 }
 
 export async function applyAllReorgAction(jobId: string) {
+  await requireAdmin();
   const res = await applyAllForJob(jobId);
   await audit({
     action: "topics.reorg_applied",
@@ -229,6 +241,7 @@ export async function applyAllReorgAction(jobId: string) {
 }
 
 export async function moveTopicAction(topicId: string, toSubjectId: string) {
+  await requireAdmin();
   try {
     await moveTopic(topicId, toSubjectId);
   } catch (e) {
@@ -239,6 +252,7 @@ export async function moveTopicAction(topicId: string, toSubjectId: string) {
 }
 
 export async function mergeTopicAction(sourceId: string, targetId: string) {
+  await requireAdmin();
   try {
     await mergeTopic(sourceId, targetId);
   } catch (e) {
@@ -249,6 +263,7 @@ export async function mergeTopicAction(sourceId: string, targetId: string) {
 }
 
 export async function renameTopicAction(topicId: string, name: string) {
+  await requireAdmin();
   try {
     await renameTopic(topicId, name);
   } catch (e) {

@@ -104,6 +104,59 @@ export async function getPlayableQuiz(quizId: string, userId: string) {
   return quiz;
 }
 
+// Recap view for an already-COMPLETED quiz. Rebuilds the QuizResult shape from
+// stored attempts + the rating-history row so the results page survives the
+// Server-Action route refresh (which would otherwise re-run the page and bounce
+// a completed quiz to the dashboard) and so results are linkable/refreshable.
+export async function getQuizResult(
+  quizId: string,
+  userId: string,
+): Promise<QuizResult | null> {
+  const quiz = await prisma.quiz.findFirst({
+    where: { id: quizId, userId, status: "COMPLETED" },
+    include: {
+      attempts: {
+        include: {
+          question: {
+            select: { id: true, correctAnswer: true, explanation: true },
+          },
+        },
+      },
+    },
+  });
+  if (!quiz) return null;
+
+  const history = await prisma.ratingHistory.findFirst({
+    where: { userId, quizId },
+    orderBy: { createdAt: "desc" },
+  });
+  const user = await prisma.user.findUniqueOrThrow({
+    where: { id: userId },
+    select: { status: true, quizCount: true },
+  });
+
+  const breakdown = quiz.attempts.map((a) => ({
+    questionId: a.question.id,
+    correct: a.isCorrect,
+    correctAnswer: a.question.correctAnswer,
+    explanation: a.question.explanation,
+  }));
+
+  return {
+    quizId,
+    total: quiz.attempts.length,
+    correct: quiz.attempts.filter((a) => a.isCorrect).length,
+    oldRating: history?.oldRating ?? quiz.ratingBefore ?? 0,
+    newRating: history?.newRating ?? quiz.ratingAfter ?? 0,
+    delta: history?.delta ?? 0,
+    confidence: history?.confidence ?? 0,
+    status: user.status,
+    quizCount: user.quizCount,
+    durationMs: quiz.durationMs ?? 0,
+    breakdown,
+  };
+}
+
 export interface SubmittedAnswer {
   questionId: string;
   selected: "A" | "B" | "C" | "D" | null;
