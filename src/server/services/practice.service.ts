@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { RATING } from "@/lib/rating/config";
+import { applyQuizRating, type AnsweredQuestion } from "@/lib/rating/elo";
 import { selectQuestions, type QuizStrategy } from "@/lib/quiz/selection";
 
 // Mirrors the EMA smoothing used by submitQuiz so practice and quizzes move the
@@ -215,18 +216,123 @@ export async function recordPracticeAnswer(
   });
 }
 
-/** Mark a practice session finished. Safe to call more than once. */
+export interface PracticeEndResult {
+  applied: boolean; // false if nothing was answered (no rating change)
+  total: number; // questions answered this session
+  correct: number;
+  oldRating: number;
+  newRating: number;
+  delta: number;
+  status: "PROVISIONAL" | "ESTABLISHED";
+}
+
+/**
+ * Finish a practice session and apply its rating impact. Like a quiz, the Elo
+ * update is computed once at the end over the recorded answers, the user's
+ * rating/quizCount/status are updated, and a RatingHistory row is written.
+ * Idempotent: the IN_PROGRESS→COMPLETED guard ensures rating is applied at most
+ * once. Sessions with zero answers close without touching rating.
+ */
 export async function endPracticeSession(
   quizId: string,
   userId: string,
   durationMs: number,
-): Promise<void> {
-  await prisma.quiz.updateMany({
-    where: { id: quizId, userId, type: "PRACTICE", status: "IN_PROGRESS" },
-    data: {
-      status: "COMPLETED",
-      completedAt: new Date(),
-      durationMs: Math.max(0, Math.floor(durationMs)),
-    },
+): Promise<PracticeEndResult> {
+  return prisma.$transaction(async (tx) => {
+    const quiz = await tx.quiz.findFirst({
+      where: { id: quizId, userId, type: "PRACTICE", status: "IN_PROGRESS" },
+      include: {
+        attempts: { include: { question: { select: { difficulty: true } } } },
+      },
+    });
+
+    const user = await tx.user.findUniqueOrThrow({ where: { id: userId } });
+
+    // Already ended (or not found): report current standing, nothing to apply.
+    if (!quiz) {
+      return {
+        applied: false,
+        total: 0,
+        correct: 0,
+        oldRating: user.rating,
+        newRating: user.rating,
+        delta: 0,
+        status: user.status,
+      };
+    }
+
+    const dur = Math.max(0, Math.floor(durationMs));
+    const graded: AnsweredQuestion[] = quiz.attempts.map((a) => ({
+      difficulty: a.question.difficulty,
+      isCorrect: a.isCorrect,
+    }));
+    const correct = graded.filter((g) => g.isCorrect).length;
+
+    // No answers — close the session without a rating change.
+    if (graded.length === 0) {
+      await tx.quiz.update({
+        where: { id: quizId },
+        data: { status: "COMPLETED", completedAt: new Date(), durationMs: dur },
+      });
+      return {
+        applied: false,
+        total: 0,
+        correct: 0,
+        oldRating: user.rating,
+        newRating: user.rating,
+        delta: 0,
+        status: user.status,
+      };
+    }
+
+    const rating = applyQuizRating({
+      currentRating: user.rating,
+      quizCount: user.quizCount,
+      isIntro: false,
+      isProvisional: user.status === "PROVISIONAL",
+      answers: graded,
+    });
+
+    const newQuizCount = user.quizCount + 1;
+    const newStatus =
+      newQuizCount >= RATING.CALIBRATION_QUIZZES ? "ESTABLISHED" : "PROVISIONAL";
+
+    await tx.user.update({
+      where: { id: userId },
+      data: { rating: rating.newRating, quizCount: newQuizCount, status: newStatus },
+    });
+
+    await tx.quiz.update({
+      where: { id: quizId },
+      data: {
+        status: "COMPLETED",
+        completedAt: new Date(),
+        ratingBefore: rating.oldRating,
+        ratingAfter: rating.newRating,
+        durationMs: dur,
+      },
+    });
+
+    await tx.ratingHistory.create({
+      data: {
+        userId,
+        oldRating: rating.oldRating,
+        newRating: rating.newRating,
+        delta: rating.delta,
+        confidence: rating.confidence,
+        quizId,
+        reason: "practice",
+      },
+    });
+
+    return {
+      applied: true,
+      total: graded.length,
+      correct,
+      oldRating: rating.oldRating,
+      newRating: rating.newRating,
+      delta: rating.delta,
+      status: newStatus,
+    };
   });
 }

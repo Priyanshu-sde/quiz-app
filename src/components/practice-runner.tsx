@@ -6,12 +6,22 @@ import {
   recordPracticeAnswerAction,
   endPracticeAction,
 } from "@/server/actions/practice.actions";
+import type { PracticeEndResult } from "@/server/services/practice.service";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
 import { cn } from "@/lib/utils";
-import { Check, ChevronRight, Lightbulb, RotateCcw, Timer, X } from "lucide-react";
+import {
+  ArrowDownRight,
+  ArrowUpRight,
+  Check,
+  ChevronRight,
+  Lightbulb,
+  RotateCcw,
+  Timer,
+  X,
+} from "lucide-react";
 
 type Choice = "A" | "B" | "C" | "D";
 
@@ -52,6 +62,8 @@ export function PracticeRunner({
   const [seen, setSeen] = useState(0); // questions answered
   const [correct, setCorrect] = useState(0);
   const [done, setDone] = useState(false);
+  // Rating outcome from the server once the session is finalized (null = pending).
+  const [endResult, setEndResult] = useState<PracticeEndResult | null>(null);
 
   // When the current question was first shown — used to record solve time.
   const enteredAt = useRef<number>(Date.now());
@@ -73,11 +85,11 @@ export function PracticeRunner({
   function finish() {
     if (!ended.current) {
       ended.current = true;
-      // Fire-and-forget: the summary is shown immediately; persistence happens
-      // in the background and refreshes the dashboard/analytics.
-      void endPracticeAction({ quizId, durationMs: Date.now() - startedAt.current }).catch(
-        () => {},
-      );
+      // Show the summary right away; the rating is finalized server-side and
+      // populated when it resolves.
+      endPracticeAction({ quizId, durationMs: Date.now() - startedAt.current })
+        .then(setEndResult)
+        .catch(() => setEndResult(null));
     }
     setDone(true);
   }
@@ -120,12 +132,36 @@ export function PracticeRunner({
               {correct}
               <span className="text-2xl text-muted-foreground">/{seen}</span>
             </p>
+            {endResult?.applied ? (
+              <div
+                className={cn(
+                  "flex items-center gap-2 font-mono text-lg font-semibold",
+                  endResult.delta >= 0 ? "text-success" : "text-destructive",
+                )}
+              >
+                {endResult.delta >= 0 ? (
+                  <ArrowUpRight className="size-5" />
+                ) : (
+                  <ArrowDownRight className="size-5" />
+                )}
+                {endResult.oldRating} → {endResult.newRating} ({endResult.delta >= 0 ? "+" : ""}
+                {endResult.delta})
+              </div>
+            ) : (
+              <p className="font-mono text-sm text-muted-foreground">
+                {endResult ? "no rating change" : "finalizing rating…"}
+              </p>
+            )}
             <div className="flex flex-wrap items-center justify-center gap-2">
               <Badge variant={accuracy >= 60 ? "success" : "warning"}>{accuracy}% accuracy</Badge>
               <Badge variant="muted">
                 <Timer className="size-3" /> {fmt(elapsed)}
               </Badge>
-              <Badge variant="muted">no rating change</Badge>
+              {endResult?.applied && (
+                <Badge variant={endResult.status === "ESTABLISHED" ? "success" : "warning"}>
+                  {endResult.status}
+                </Badge>
+              )}
             </div>
             <div className="mt-2 flex gap-3">
               <Button variant="outline" onClick={onExit}>

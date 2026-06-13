@@ -12,6 +12,7 @@ import {
   endPracticeSession,
   type PracticeSession,
   type PracticeAnswerResult,
+  type PracticeEndResult,
 } from "@/server/services/practice.service";
 
 async function requireUser() {
@@ -74,11 +75,12 @@ const endSchema = z.object({
   durationMs: z.number().int().nonnegative().default(0),
 });
 
-/** Finish a practice session and refresh the user's stats views. */
-export async function endPracticeAction(input: unknown): Promise<void> {
+/** Finish a practice session, apply its rating impact and refresh stats views. */
+export async function endPracticeAction(input: unknown): Promise<PracticeEndResult> {
   const userId = await requireUser();
   const p = endSchema.parse(input);
-  await endPracticeSession(p.quizId, userId, p.durationMs);
+  const result = await endPracticeSession(p.quizId, userId, p.durationMs);
   revalidatePath("/dashboard");
   revalidatePath("/analytics");
+  return result;
 }

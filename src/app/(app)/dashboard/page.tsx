@@ -170,7 +170,6 @@ export default async function DashboardPage() {
               <p className="text-sm text-muted-foreground">No quizzes yet.</p>
             )}
             {d.recentQuizzes.map((q) => {
-              const isPractice = q.type === "PRACTICE";
               const delta = (q.ratingAfter ?? 0) - (q.ratingBefore ?? 0);
               const up = delta >= 0;
               return (
@@ -184,20 +183,16 @@ export default async function DashboardPage() {
                       {q.questions} Q
                     </span>
                   </div>
-                  {isPractice ? (
-                    <span className="font-mono text-sm text-muted-foreground">practice</span>
-                  ) : (
-                    <span
-                      className={cn(
-                        "flex items-center gap-1 font-mono text-sm font-medium",
-                        up ? "text-success" : "text-destructive",
-                      )}
-                    >
-                      {up ? <ArrowUpRight className="size-3" /> : <ArrowDownRight className="size-3" />}
-                      {up ? "+" : ""}
-                      {delta}
-                    </span>
-                  )}
+                  <span
+                    className={cn(
+                      "flex items-center gap-1 font-mono text-sm font-medium",
+                      up ? "text-success" : "text-destructive",
+                    )}
+                  >
+                    {up ? <ArrowUpRight className="size-3" /> : <ArrowDownRight className="size-3" />}
+                    {up ? "+" : ""}
+                    {delta}
+                  </span>
                 </div>
               );
             })}

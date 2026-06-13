@@ -148,7 +148,8 @@ export function PracticeBuilder({
         </div>
         <p className="text-muted-foreground">
           Answer at your own pace with instant feedback after every question. End
-          whenever you like — practice never affects your rating. Your rating is{" "}
+          whenever you like — your answers count toward your rating and knowledge
+          graph. Your rating is{" "}
           <span className="font-mono text-foreground">{rating}</span>.
         </p>
       </div>
