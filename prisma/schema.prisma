@@ -1,0 +1,395 @@
+// Interview Prep Platform — Prisma schema
+// pgvector used for question similarity (vector column declared via Unsupported + raw SQL index).
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector]
+}
+
+// ----------------------------------------------------------------------------
+// Enums
+// ----------------------------------------------------------------------------
+
+enum UserStatus {
+  PROVISIONAL
+  ESTABLISHED
+}
+
+enum QuestionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum QuizType {
+  INTRO
+  ADAPTIVE // knowledge-graph driven: graph-weighted + random mix
+  WEAK_TOPICS // strengthen weak topics
+  RANDOM // random questions within the rating band
+  HARD // challenging — difficulty above the user's rating
+  NORMAL // balanced, difficulty around the user's rating
+}
+
+enum QuizStatus {
+  IN_PROGRESS
+  COMPLETED
+  ABANDONED
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum GenerationMode {
+  GLOBAL
+  SUBJECT
+}
+
+enum AdminRole {
+  ADMIN
+  SUPERADMIN
+}
+
+enum ReorgOpKind {
+  MOVE
+  MERGE
+  CREATE
+}
+
+enum ReorgProposalStatus {
+  PENDING
+  APPLIED
+  REJECTED
+}
+
+// ----------------------------------------------------------------------------
+// Users & rating
+// ----------------------------------------------------------------------------
+
+model User {
+  id           String     @id @default(cuid())
+  userId       String     @unique // unique username
+  name         String
+  passwordHash String
+  rating       Int        @default(1000)
+  status       UserStatus @default(PROVISIONAL)
+  quizCount    Int        @default(0) // completed quizzes
+  introDone    Boolean    @default(false)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  quizzes        Quiz[]
+  attempts       QuizAttempt[]
+  ratingHistory  RatingHistory[]
+  topicStats     UserTopicStat[]
+
+  @@index([rating])
+  @@map("users")
+}
+
+model RatingHistory {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  oldRating    Int
+  newRating    Int
+  delta        Int
+  confidence   Float // 0..1 — calibration confidence
+  quizId       String?
+  reason       String   @default("quiz")
+  createdAt    DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@map("rating_history")
+}
+
+// Per-user per-topic performance (weak/strong topic tracking + spaced repetition input).
+model UserTopicStat {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  topicId     String
+  topic       Topic    @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  seen        Int      @default(0)
+  correct     Int      @default(0)
+  // exponential-moving-average accuracy, used for weakness scoring
+  emaAccuracy Float    @default(0.5)
+  lastSeenAt  DateTime?
+  updatedAt   DateTime @updatedAt
+
+  @@unique([userId, topicId])
+  @@index([userId])
+  @@map("user_topic_stats")
+}
+
+// ----------------------------------------------------------------------------
+// Subjects & topics
+// ----------------------------------------------------------------------------
+
+model Subject {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  slug        String   @unique
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  topics    Topic[]
+  questions Question[]
+
+  @@map("subjects")
+}
+
+model Topic {
+  id              String   @id @default(cuid())
+  subjectId       String
+  subject         Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  name            String
+  importanceScore Int      @default(50) // 0..100
+  frequencyScore  Int      @default(50) // 0..100 — interview frequency
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  questions  Question[]
+  userStats  UserTopicStat[]
+
+  @@unique([subjectId, name])
+  @@index([subjectId, frequencyScore])
+  @@map("topics")
+}
+
+// ----------------------------------------------------------------------------
+// Questions & embeddings
+// ----------------------------------------------------------------------------
+
+model Question {
+  id             String         @id @default(cuid())
+  subjectId      String
+  subject        Subject        @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  topicId        String
+  topic          Topic          @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  difficulty     Int // ~600..3000, calibrated like rating scale
+  question       String
+  optionA        String
+  optionB        String
+  optionC        String
+  optionD        String
+  correctAnswer  String // "A" | "B" | "C" | "D"
+  explanation    String
+  tags           String[]       @default([])
+  frequencyScore Int            @default(50)
+  status         QuestionStatus @default(PENDING)
+  sourceModel    String
+  generatedAt    DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  // Vector embedding — pgvector. Managed via raw SQL (see migration).
+  embedding Unsupported("vector(1024)")?
+
+  // analytics
+  timesServed   Int @default(0)
+  timesCorrect  Int @default(0)
+  totalSolveMs  BigInt @default(0)
+
+  quizQuestions QuizQuestion[]
+  attempts      QuizAttempt[]
+
+  @@index([subjectId, status])
+  @@index([topicId, difficulty])
+  @@index([status, difficulty])
+  @@map("questions")
+}
+
+// ----------------------------------------------------------------------------
+// Quizzes
+// ----------------------------------------------------------------------------
+
+model Quiz {
+  id          String     @id @default(cuid())
+  userId      String
+  user        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type        QuizType   @default(ADAPTIVE)
+  status      QuizStatus @default(IN_PROGRESS)
+  targetRating Int       // rating snapshot quiz was built for
+  ratingBefore Int?
+  ratingAfter  Int?
+  durationMs   Int?       // total wall-clock time the user spent on the quiz
+  topicFilter   String[]  @default([]) // topic IDs the user constrained to (empty = all)
+  subjectFilter String[]  @default([]) // subject IDs the user constrained to (empty = all)
+  createdAt   DateTime   @default(now())
+  completedAt DateTime?
+
+  questions QuizQuestion[]
+  attempts  QuizAttempt[]
+
+  @@index([userId, createdAt])
+  @@map("quizzes")
+}
+
+model QuizQuestion {
+  id         String   @id @default(cuid())
+  quizId     String
+  quiz       Quiz     @relation(fields: [quizId], references: [id], onDelete: Cascade)
+  questionId String
+  question   Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  order      Int
+
+  @@unique([quizId, questionId])
+  @@index([quizId, order])
+  @@map("quiz_questions")
+}
+
+model QuizAttempt {
+  id         String   @id @default(cuid())
+  quizId     String
+  quiz       Quiz     @relation(fields: [quizId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  questionId String
+  question   Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  selected   String? // "A".."D" | null if unanswered
+  isCorrect  Boolean  @default(false)
+  solveMs    Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  @@unique([quizId, questionId])
+  @@index([userId, questionId])
+  @@index([userId, isCorrect])
+  @@map("quiz_attempts")
+}
+
+// ----------------------------------------------------------------------------
+// Background jobs (mirror BullMQ jobs for admin visibility)
+// ----------------------------------------------------------------------------
+
+model TopicGenerationJob {
+  id        String    @id @default(cuid())
+  subjectId String
+  status    JobStatus @default(QUEUED)
+  bullJobId String?
+  topicsCreated Int   @default(0)
+  error     String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([status])
+  @@map("topic_generation_jobs")
+}
+
+model QuestionGenerationJob {
+  id         String         @id @default(cuid())
+  mode       GenerationMode
+  subjectId  String?
+  requested  Int            @default(0)
+  minDifficulty Int?        // target difficulty band for generated questions
+  maxDifficulty Int?
+  generated  Int            @default(0)
+  rejected   Int            @default(0)
+  duplicates Int            @default(0)
+  status     JobStatus      @default(QUEUED)
+  bullJobId  String?
+  error      String?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  @@index([status])
+  @@map("question_generation_jobs")
+}
+
+// Re-grades the difficulty of existing questions against the current rubric.
+model QuestionRegradeJob {
+  id        String    @id @default(cuid())
+  subjectId String? // null = whole bank
+  status    JobStatus @default(QUEUED)
+  bullJobId String?
+  total     Int       @default(0) // questions in scope
+  processed Int       @default(0)
+  updated   Int       @default(0) // difficulty actually changed
+  failed    Int       @default(0)
+  error     String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([status])
+  @@map("question_regrade_jobs")
+}
+
+// ----------------------------------------------------------------------------
+// Topic reorganization (AI taxonomy scan → admin review → apply)
+// ----------------------------------------------------------------------------
+
+model TopicReorgJob {
+  id        String         @id @default(cuid())
+  scope     GenerationMode // GLOBAL or SUBJECT
+  subjectId String? // set for SUBJECT scope
+  status    JobStatus      @default(QUEUED)
+  bullJobId String?
+  error     String?
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+
+  proposals TopicReorgProposal[]
+
+  @@index([status])
+  @@map("topic_reorg_jobs")
+}
+
+model TopicReorgProposal {
+  id               String              @id @default(cuid())
+  jobId            String
+  job              TopicReorgJob       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  kind             ReorgOpKind
+  topicId          String? // MOVE/MERGE source (existing topic)
+  topicName        String // display / CREATE name
+  fromSubjectId    String?
+  toSubjectId      String? // MOVE/CREATE target subject
+  mergeIntoTopicId String? // MERGE survivor
+  importanceScore  Int? // CREATE
+  frequencyScore   Int? // CREATE
+  reasoning        String
+  status           ReorgProposalStatus @default(PENDING)
+  createdAt        DateTime            @default(now())
+
+  @@index([jobId, status])
+  @@map("topic_reorg_proposals")
+}
+
+// ----------------------------------------------------------------------------
+// Admin & audit
+// ----------------------------------------------------------------------------
+
+model AdminUser {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  name         String
+  passwordHash String
+  role         AdminRole @default(ADMIN)
+  createdAt    DateTime  @default(now())
+
+  auditLogs AuditLog[]
+
+  @@map("admin_users")
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  adminId    String?
+  admin      AdminUser? @relation(fields: [adminId], references: [id], onDelete: SetNull)
+  action     String
+  entityType String
+  entityId   String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, createdAt])
+  @@map("audit_logs")
+}
