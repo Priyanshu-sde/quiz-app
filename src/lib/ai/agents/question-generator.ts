@@ -14,7 +14,7 @@ export const mcqSchema = z.object({
 });
 export type GeneratedMCQ = z.infer<typeof mcqSchema>;
 
-const JSON_SCHEMA = {
+const MCQ_ITEM_SCHEMA = {
   type: "object",
   additionalProperties: false,
   properties: {
@@ -41,9 +41,24 @@ const JSON_SCHEMA = {
   ],
 };
 
+// Batched output — many MCQs per call to amortize the system prompt + thinking.
+const BATCH_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    questions: { type: "array", items: MCQ_ITEM_SCHEMA },
+  },
+  required: ["questions"],
+};
+
 // Shared difficulty calibration — used both when authoring new questions and when
 // re-grading existing ones, so both stay on the same scale.
 export const DIFFICULTY_RUBRIC = `DIFFICULTY CALIBRATION — this is the most important rule.
+Difficulty is a SKILL RATING on a 0–5000 scale (Elo-style), NOT a percentage and NOT out of 100.
+0 means a total novice who knows nothing about the topic; 5000 means world-class, top-of-field
+mastery. For orientation: ~1000 ≈ a beginner, ~1500 ≈ early practitioner, ~2000 ≈ solid working
+engineer, ~2500 ≈ strong senior, ~3000+ ≈ expert, and 4000+ is exceptionally rare. So a difficulty
+of 1200 out of 5000 is an easy, early-learner question — choose the NUMBER on this 0–5000 scale.
 The difficulty describes the EXPERIENCE LEVEL of the person who should be able to answer
 the question. Judge a question's ACTUAL difficulty — the depth of concept, the amount of
 reasoning, how niche the knowledge is — against that persona. A hard question must NOT be
@@ -63,15 +78,16 @@ labelled with a low difficulty; the number MUST match the band:
 When unsure, err on the SIMPLER (lower) side.`;
 
 const SYSTEM = `You are an expert author of technical-interview multiple-choice questions.
-Write ONE high-quality MCQ for the requested subject/topic with these rules:
+Write high-quality MCQs for the requested subject/topic with these rules:
 - Exactly four options (A-D), exactly one correct.
 - Plausible distractors that reflect common misconceptions — not obviously wrong.
-- The question must be self-contained and unambiguous.
+- Each question must be self-contained and unambiguous.
 - explanation: explain why the correct answer is right AND briefly why the others are wrong.
 - tags: 2-5 short concept tags.
+- When asked for several questions, make them DISTINCT — different sub-concepts and angles, no near-duplicates.
 
 ${DIFFICULTY_RUBRIC}
-Set the "difficulty" field to the requested target.
+Set each question's "difficulty" field to the requested target for that question.
 
 Avoid trivia; test conceptual understanding. Never reference "the above" or images.`;
 
@@ -85,32 +101,57 @@ export function personaFor(d: number): string {
   return "an expert/architect — subtle internals and complex multi-factor reasoning";
 }
 
-export async function generateQuestion(args: {
+/**
+ * Generate a BATCH of MCQs in a single Claude call — one per requested target
+ * difficulty. Batching amortizes the (large, identical) system prompt and the
+ * adaptive-thinking pass across many questions, cutting calls and token cost.
+ * Returns up to `targets.length` validated MCQs (the model may occasionally
+ * return fewer; extras are clamped).
+ */
+export async function generateQuestions(args: {
   subject: string;
   topic: string;
-  targetDifficulty: number;
+  targets: number[]; // one target difficulty per question to produce
   avoidHints?: string[]; // recent question stems to steer away from
-}): Promise<GeneratedMCQ> {
+}): Promise<GeneratedMCQ[]> {
+  const n = args.targets.length;
+  if (n === 0) return [];
+
   const avoid =
     args.avoidHints && args.avoidHints.length
-      ? `\n\nAvoid producing anything similar to these existing questions:\n${args.avoidHints
+      ? `\n\nAvoid producing anything similar to these existing questions (do not paraphrase them):\n${args.avoidHints
           .map((h, i) => `${i + 1}. ${h}`)
           .join("\n")}`
       : "";
 
-  const result = await generateStructured<GeneratedMCQ>({
+  const targetLines = args.targets
+    .map(
+      (d, i) =>
+        `${i + 1}. difficulty ~${d} (answerable by ${personaFor(d)})`,
+    )
+    .join("\n");
+
+  const result = await generateStructured<{ questions: unknown[] }>({
     system: SYSTEM,
-    prompt: `Subject: ${args.subject}\nTopic: ${args.topic}\nTarget difficulty: ~${args.targetDifficulty} — write this so it is answerable by ${personaFor(args.targetDifficulty)}. Set the "difficulty" field to about ${args.targetDifficulty}.\n\nGenerate one MCQ.${avoid}`,
-    schema: JSON_SCHEMA,
-    schemaName: "mcq",
-    maxTokens: 3000,
+    prompt: `Subject: ${args.subject}\nTopic: ${args.topic}\n\nGenerate exactly ${n} DISTINCT MCQ${n === 1 ? "" : "s"} for this topic — one for each target below, in order. Set each question's "difficulty" field to about its listed target (remember the 0–5000 scale).\n\nTargets:\n${targetLines}${avoid}`,
+    schema: BATCH_SCHEMA,
+    schemaName: "mcq_batch",
+    // Scale the token budget with batch size (question + 4 options + explanation).
+    maxTokens: Math.min(16000, 1500 + 1400 * n),
     effort: "medium",
   });
 
-  return mcqSchema.parse(result);
+  const raw = Array.isArray(result?.questions) ? result.questions : [];
+  const parsed: GeneratedMCQ[] = [];
+  for (const item of raw.slice(0, n)) {
+    const ok = mcqSchema.safeParse(item);
+    if (ok.success) parsed.push(ok.data); // skip any malformed entry rather than fail the batch
+  }
+  return parsed;
 }
 
-// Text used for the embedding — stem + options capture semantic identity.
-export function embeddingText(q: GeneratedMCQ): string {
-  return `${q.question}\nA. ${q.optionA}\nB. ${q.optionB}\nC. ${q.optionC}\nD. ${q.optionD}`;
+// Text used for the embedding — only the question stem (no options or metadata),
+// so dedup keys on the semantic identity of what's being asked.
+export function embeddingText(q: Pick<GeneratedMCQ, "question">): string {
+  return q.question;
 }

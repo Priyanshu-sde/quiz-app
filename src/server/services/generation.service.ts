@@ -3,12 +3,13 @@ import { env } from "@/lib/env";
 import { AI_MODEL } from "@/lib/ai/anthropic";
 import { discoverTopics } from "@/lib/ai/agents/topic-discovery";
 import {
-  generateQuestion,
+  generateQuestions,
   embeddingText,
 } from "@/lib/ai/agents/question-generator";
 import { regradeQuestion } from "@/lib/ai/agents/question-regrader";
-import { embedOne } from "@/lib/ai/embeddings";
+import { embed } from "@/lib/ai/embeddings";
 import { isDuplicate } from "@/lib/ai/similarity";
+import { mapWithConcurrency } from "@/lib/ai/concurrency";
 import {
   createQuestionWithEmbedding,
   recentStemsForTopic,
@@ -90,17 +91,23 @@ async function buildPlan(
 ): Promise<PlanItem[]> {
   const topics = await prisma.topic.findMany({
     where: mode === "SUBJECT" && subjectId ? { subjectId } : {},
-    include: { subject: { select: { name: true } }, _count: { select: { questions: true } } },
+    include: {
+      subject: { select: { name: true } },
+      // Coverage = usable questions only; rejected ones don't make a topic "covered".
+      _count: { select: { questions: { where: { status: { not: "REJECTED" } } } } },
+    },
   });
   if (topics.length === 0) return [];
 
-  // priority weight: frequency emphasised, reduced by existing coverage.
+  // Priority weight: frequency/importance, strongly boosted for thin/empty topics.
   const scored = topics.map((t) => {
     const coverage = t._count.questions;
     const freq = t.frequencyScore / 100;
     const importance = t.importanceScore / 100;
     const deficit = 1 / (1 + coverage); // few questions -> high
-    const weight = (freq * 0.6 + importance * 0.4) * (0.4 + deficit);
+    // Topics with NO questions get the biggest leg up, then very thin ones.
+    const emptyBonus = coverage === 0 ? 2.5 : coverage < 3 ? 1.5 : 1.0;
+    const weight = (freq * 0.6 + importance * 0.4) * (0.4 + deficit) * emptyBonus;
     return { t, weight };
   });
 
@@ -129,6 +136,36 @@ async function buildPlan(
   return plan.filter((p) => p.count > 0);
 }
 
+// How many MCQs to request per Claude call, and how many calls run at once.
+const BATCH_SIZE = 5;
+const GEN_CONCURRENCY = 4;
+
+function isAuthError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  return status === 401 || status === 403;
+}
+
+/**
+ * Spread `count` target difficulties across [minD, maxD] so a topic gets even
+ * coverage of the band (with light jitter) instead of clustering randomly.
+ */
+function spreadTargets(count: number, minD: number, maxD: number): number[] {
+  const span = Math.max(0, maxD - minD);
+  if (count <= 1) return [Math.round(minD + span / 2)];
+  const out: number[] = [];
+  for (let i = 0; i < count; i++) {
+    const base = minD + (span * i) / (count - 1);
+    const jitter = (Math.random() - 0.5) * (span / count);
+    out.push(Math.min(maxD, Math.max(minD, Math.round(base + jitter))));
+  }
+  return out;
+}
+
+interface BatchTask {
+  item: PlanItem;
+  targets: number[];
+}
+
 export async function runQuestionGeneration(jobId: string) {
   const job = await prisma.questionGenerationJob.update({
     where: { id: jobId },
@@ -140,74 +177,122 @@ export async function runQuestionGeneration(jobId: string) {
     // Target difficulty band — admin-configurable, defaults to a broad interview range.
     const minD = job.minDifficulty ?? 900;
     const maxD = job.maxDifficulty ?? 2500;
-    const span = Math.max(0, maxD - minD);
+
+    // Per-topic context: frequency score + a mutable avoid-list (recent stems).
+    const freqByTopic = new Map<string, number>();
+    const avoidByTopic = new Map<string, string[]>();
+    await Promise.all(
+      plan.map(async (item) => {
+        const topic = await prisma.topic.findUniqueOrThrow({
+          where: { id: item.topicId },
+          select: { frequencyScore: true },
+        });
+        freqByTopic.set(item.topicId, topic.frequencyScore);
+        avoidByTopic.set(item.topicId, await recentStemsForTopic(item.topicId, 6));
+      }),
+    );
+
+    // Flatten the plan into batch tasks (≤ BATCH_SIZE MCQs each), spreading
+    // each topic's difficulty targets across the requested band.
+    const tasks: BatchTask[] = [];
+    for (const item of plan) {
+      const targets = spreadTargets(item.count, minD, maxD);
+      for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+        tasks.push({ item, targets: targets.slice(i, i + BATCH_SIZE) });
+      }
+    }
+
     let generated = 0;
     let rejected = 0;
     let duplicates = 0;
+    let lastFlush = 0;
+    const flush = async (force = false) => {
+      const done = generated + rejected + duplicates;
+      if (force || done - lastFlush >= 5) {
+        lastFlush = done;
+        await prisma.questionGenerationJob.update({
+          where: { id: jobId },
+          data: { generated, rejected, duplicates },
+        });
+      }
+    };
 
-    for (const item of plan) {
-      const avoid = await recentStemsForTopic(item.topicId, 6);
-      const topic = await prisma.topic.findUniqueOrThrow({
-        where: { id: item.topicId },
-        select: { frequencyScore: true },
-      });
+    await mapWithConcurrency(tasks, GEN_CONCURRENCY, async (task) => {
+      const { item, targets } = task;
+      const avoid = avoidByTopic.get(item.topicId) ?? [];
 
-      for (let i = 0; i < item.count; i++) {
-        // Difficulty target: sampled within the admin-requested band.
-        const target = minD + Math.floor(Math.random() * (span + 1));
+      let mcqs;
+      try {
+        mcqs = await generateQuestions({
+          subject: item.subjectName,
+          topic: item.topicName,
+          targets,
+          avoidHints: avoid.slice(0, 6),
+        });
+      } catch (err) {
+        // Auth/permission errors won't fix themselves — abort the whole job.
+        if (isAuthError(err)) {
+          throw new Error(
+            `Anthropic auth failed: check ANTHROPIC_API_KEY. ${(err as Error).message}`,
+          );
+        }
+        rejected += targets.length;
+        console.error("[gen] batch failed:", err);
+        await flush();
+        return;
+      }
+
+      // Anything the model under-delivered counts as rejected.
+      rejected += Math.max(0, targets.length - mcqs.length);
+      if (mcqs.length === 0) {
+        await flush();
+        return;
+      }
+
+      // One Voyage call for the whole batch.
+      let vectors: number[][];
+      try {
+        vectors = await embed(mcqs.map(embeddingText), "document");
+      } catch (err) {
+        rejected += mcqs.length;
+        console.error("[gen] embed failed:", err);
+        await flush();
+        return;
+      }
+
+      const freq = freqByTopic.get(item.topicId) ?? 50;
+      for (let k = 0; k < mcqs.length; k++) {
+        const mcq = mcqs[k];
+        const vec = vectors[k];
         try {
-          const mcq = await generateQuestion({
-            subject: item.subjectName,
-            topic: item.topicName,
-            targetDifficulty: target,
-            avoidHints: avoid,
-          });
-
-          const vec = await embedOne(embeddingText(mcq), "document");
-          const { duplicate, topMatch } = await isDuplicate(
+          const { duplicate } = await isDuplicate(
             vec,
             env.SIMILARITY_THRESHOLD,
             item.subjectId,
           );
-
           if (duplicate) {
             duplicates++;
             continue;
           }
-
           await createQuestionWithEmbedding({
             subjectId: item.subjectId,
             topicId: item.topicId,
             mcq,
             embedding: vec,
-            frequencyScore: topic.frequencyScore,
+            frequencyScore: freq,
             sourceModel: AI_MODEL,
             status: "PENDING",
           });
           generated++;
+          // Steer later batches for this topic away from what we just wrote.
           avoid.unshift(mcq.question);
-          void topMatch;
         } catch (err) {
-          // Auth/permission errors won't fix themselves — abort the whole job.
-          const status = (err as { status?: number })?.status;
-          if (status === 401 || status === 403) {
-            throw new Error(
-              `Anthropic auth failed (${status}): check ANTHROPIC_API_KEY. ${(err as Error).message}`,
-            );
-          }
           rejected++;
-          console.error("[gen] question failed:", err);
-        }
-
-        // Periodically flush progress for admin UI.
-        if ((generated + rejected + duplicates) % 5 === 0) {
-          await prisma.questionGenerationJob.update({
-            where: { id: jobId },
-            data: { generated, rejected, duplicates },
-          });
+          console.error("[gen] persist failed:", err);
         }
       }
-    }
+      await flush();
+    });
 
     await prisma.questionGenerationJob.update({
       where: { id: jobId },

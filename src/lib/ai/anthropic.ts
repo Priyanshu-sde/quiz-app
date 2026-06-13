@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { env } from "@/lib/env";
+import { withRetry } from "./concurrency";
 
 export const anthropic = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
 
@@ -39,26 +40,41 @@ export async function generateStructured<T>(args: {
     messages: [{ role: "user", content: args.prompt }],
   } as unknown as Anthropic.MessageStreamParams;
 
-  const stream = anthropic.messages.stream(params);
+  // Retry transient failures (429 rate limits, 529 overloaded, 5xx, network).
+  // Auth/client errors (401/403/400) and refusals are not retried.
+  return withRetry(
+    async () => {
+      const stream = anthropic.messages.stream(params);
+      const message = await stream.finalMessage();
 
-  const message = await stream.finalMessage();
+      if (message.stop_reason === "refusal") {
+        const e = new Error("Claude refused to generate the requested content");
+        (e as { noRetry?: boolean }).noRetry = true;
+        throw e;
+      }
 
-  if (message.stop_reason === "refusal") {
-    throw new Error("Claude refused to generate the requested content");
-  }
+      const text = message.content
+        .filter((b): b is Anthropic.TextBlock => b.type === "text")
+        .map((b) => b.text)
+        .join("");
 
-  const text = message.content
-    .filter((b): b is Anthropic.TextBlock => b.type === "text")
-    .map((b) => b.text)
-    .join("");
+      if (!text) throw new Error("Empty response from Claude");
 
-  if (!text) throw new Error("Empty response from Claude");
-
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    // Defensive: strip markdown fences if the model wrapped output.
-    const cleaned = text.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
-    return JSON.parse(cleaned) as T;
-  }
+      try {
+        return JSON.parse(text) as T;
+      } catch {
+        // Defensive: strip markdown fences if the model wrapped output.
+        const cleaned = text.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
+        return JSON.parse(cleaned) as T;
+      }
+    },
+    {
+      retries: 3,
+      onRetry: (err, attempt, delay) =>
+        console.warn(
+          `[anthropic] transient error, retry ${attempt} in ${delay}ms:`,
+          (err as Error)?.message ?? err,
+        ),
+    },
+  );
 }
