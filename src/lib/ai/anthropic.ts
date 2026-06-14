@@ -5,6 +5,7 @@ import { withRetry } from "./concurrency";
 export const anthropic = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
 
 export const AI_MODEL = env.ANTHROPIC_MODEL;
+export const REVIEW_MODEL = env.ANTHROPIC_REVIEW_MODEL;
 
 type JsonSchema = Record<string, unknown>;
 
@@ -22,20 +23,26 @@ export async function generateStructured<T>(args: {
   schemaName: string;
   maxTokens?: number;
   effort?: "low" | "medium" | "high";
+  // Override the model (e.g. a small reviewer model). Defaults to AI_MODEL.
+  model?: string;
+  // Adaptive thinking + `effort` are Opus-only. Set "off" for models like
+  // Haiku 4.5 that reject both but still support structured outputs.
+  thinking?: "adaptive" | "off";
 }): Promise<T> {
+  const thinkingMode = args.thinking ?? "adaptive";
   // Cast through unknown: adaptive thinking + output_config.format may not be
   // present in older SDK type defs, but the API accepts them.
+  const outputConfig: Record<string, unknown> = {
+    format: { type: "json_schema", schema: args.schema },
+  };
+  // `effort` errors on Haiku/older models — only send it with adaptive thinking.
+  if (thinkingMode === "adaptive") outputConfig.effort = args.effort ?? "medium";
+
   const params = {
-    model: AI_MODEL,
+    model: args.model ?? AI_MODEL,
     max_tokens: args.maxTokens ?? 8000,
-    thinking: { type: "adaptive" },
-    output_config: {
-      effort: args.effort ?? "medium",
-      format: {
-        type: "json_schema",
-        schema: args.schema,
-      },
-    },
+    ...(thinkingMode === "adaptive" ? { thinking: { type: "adaptive" } } : {}),
+    output_config: outputConfig,
     system: args.system,
     messages: [{ role: "user", content: args.prompt }],
   } as unknown as Anthropic.MessageStreamParams;

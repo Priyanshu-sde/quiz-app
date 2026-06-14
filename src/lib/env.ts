@@ -9,6 +9,8 @@ const schema = z.object({
 
   ANTHROPIC_API_KEY: z.string().min(1),
   ANTHROPIC_MODEL: z.string().default("claude-opus-4-8"),
+  // Small, fast model used to auto-review generated questions for correctness.
+  ANTHROPIC_REVIEW_MODEL: z.string().default("claude-haiku-4-5"),
 
   VOYAGE_API_KEY: z.string().min(1),
   VOYAGE_MODEL: z.string().default("voyage-3.5"),

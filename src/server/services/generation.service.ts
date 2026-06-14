@@ -7,6 +7,7 @@ import {
   embeddingText,
 } from "@/lib/ai/agents/question-generator";
 import { regradeQuestion } from "@/lib/ai/agents/question-regrader";
+import { reviewQuestion } from "@/lib/ai/agents/question-reviewer";
 import { embed } from "@/lib/ai/embeddings";
 import { isDuplicate } from "@/lib/ai/similarity";
 import { mapWithConcurrency } from "@/lib/ai/concurrency";
@@ -274,6 +275,24 @@ export async function runQuestionGeneration(jobId: string) {
             duplicates++;
             continue;
           }
+
+          // Auto-review with the small model. APPROVE → serve immediately;
+          // REJECT → store as REJECTED (kept for dedup + admin visibility);
+          // a review error falls back to PENDING for human review.
+          let status: "APPROVED" | "REJECTED" | "PENDING" = "PENDING";
+          try {
+            const verdict = await reviewQuestion(mcq);
+            status = verdict.approved ? "APPROVED" : "REJECTED";
+            if (!verdict.approved) {
+              console.warn(
+                `[gen] AI-rejected (${item.topicName}): ${verdict.reason}`,
+              );
+            }
+          } catch (err) {
+            if (isAuthError(err)) throw err; // bubble to the outer catch → abort job
+            console.error("[gen] review failed, leaving PENDING:", err);
+          }
+
           await createQuestionWithEmbedding({
             subjectId: item.subjectId,
             topicId: item.topicId,
@@ -281,12 +300,14 @@ export async function runQuestionGeneration(jobId: string) {
             embedding: vec,
             frequencyScore: freq,
             sourceModel: AI_MODEL,
-            status: "PENDING",
+            status,
           });
-          generated++;
+          if (status === "REJECTED") rejected++;
+          else generated++; // APPROVED or PENDING — a usable stored question
           // Steer later batches for this topic away from what we just wrote.
           avoid.unshift(mcq.question);
         } catch (err) {
+          if (isAuthError(err)) throw err;
           rejected++;
           console.error("[gen] persist failed:", err);
         }
